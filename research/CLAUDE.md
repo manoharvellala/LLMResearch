@@ -122,7 +122,11 @@ Next steps.
    samples for a tighter refusal-rate estimate — n=10 is still a small sample
    (each percentage point = 1 sample).
 5. An interactive attention-weight visualization (charts, not generation
-   results) was published as a private Claude Artifact mid-session, titled
-   "Attention Sink Autopsy" — it covers everything through v9 but was not
-   re-checked against later script edits; treat `attention_head_stats.json`
-   as the source of truth, not the artifact, if they ever diverge.
+   results), titled "Attention Sink Autopsy", is checked into this repo as
+   `research/attention_sink_autopsy.html` — open it in a browser. It covers
+   everything through v9 (embeds a static copy of `attention_head_stats.json`
+   at the time it was last regenerated, not a live read of the file — if you
+   change the script and rerun it, the HTML needs to be regenerated too, it
+   won't pick up new data automatically). It was also published as a private
+   Claude Artifact mid-session; that link isn't guaranteed to persist, treat
+   the committed HTML as the durable copy.
