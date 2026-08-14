@@ -1,1 +1,3 @@
 @AGENTS.md
+@README_RESEARCH.md
+@research/CLAUDE.md

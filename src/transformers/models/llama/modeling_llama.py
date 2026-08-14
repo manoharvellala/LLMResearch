@@ -216,39 +216,80 @@ def eager_attention_forward(
 
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
 
-    # --- System Prompt Attention Amplification ---
-    # In later layers (> 25), boost attention scores for system prompt token positions
-    # using a sine wave envelope. This reinforces system prompt context that decays
-    # in deeper layers, improving instruction-following compliance.
-    # Activate only during prefill (query_len > 1) to match original research behaviour.
-    system_prompt_len = getattr(module.config, "system_prompt_len", None)
-    layer_threshold  = getattr(module.config, "layer_threshold", 25)
-    query_len = query.shape[2]
-    if system_prompt_len is not None and module.layer_idx > layer_threshold and query_len > 1:
-        start = 2  # skip BOS / header tokens
-        end = min(100, attn_weights.shape[-1])
-        if end > start:
-            start_part = attn_weights[:, :, :, :start]
-            middle_part = attn_weights[:, :, :, start:end]
-            rest_part = attn_weights[:, :, :, end:]
-
-            # Sine envelope over [0, π] → peaks at the centre of the system prompt
-            seg_len = middle_part.size(-1)
-            sine_wave = torch.sin(
-                torch.linspace(0, math.pi, seg_len, device=attn_weights.device, dtype=attn_weights.dtype)
-            )
-            sine_wave = (sine_wave + 1) / 2  # rescale to [0, 1]
-            sine_wave = sine_wave.view(1, 1, 1, -1).expand_as(middle_part)
-
-            amplification_value = getattr(module.config, "amplification_value", 10.0)
-            middle_part = sine_wave * amplification_value  # replace scores (matches original)
-            attn_weights = torch.cat((start_part, middle_part, rest_part), dim=-1)
-    # --- End System Prompt Attention Amplification ---
-
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+
+    # --- System Prompt Attention Amplification (v5: post-softmax, spiky, magnitude-matched) ---
+    # v1-v4 (see git history) all operated on the PRE-softmax logits -- overwriting, adding, or
+    # multiplying them -- and every version either failed to move generation behaviour or moved
+    # it the wrong way, because the logit->probability relationship is nonlinear and shared
+    # across the whole row (softmax renormalizes globally, so a local logit change interacts with
+    # everything else in ways that are hard to predict or target). v5 instead edits the REAL
+    # post-softmax probabilities directly, which is exactly what gets plotted on this page and
+    # exactly what feeds into the weighted sum over values -- so what you set is what you get,
+    # with no nonlinear surprise in between:
+    #   - User-message weights are left completely untouched.
+    #   - System-prompt weights (excluding BOS/header) are overwritten with a rapid, low-amplitude
+    #     sine oscillation -- many small spikes rather than one smooth hump -- scaled so their
+    #     total lands in the range the embedding re-stress defense (Defense #1) actually achieves
+    #     on this same prompt (~0.6-0.67 share).
+    #   - A row of post-softmax weights must sum to 1. Holding the user message fixed AND pushing
+    #     the system prompt up to re-stress's range can overshoot 1 for heads whose baseline user
+    #     share is already large (e.g. Head 15 at 54%) -- there is no way to satisfy both exactly
+    #     for every head. The BOS/header tokens (positions before the system prompt's real content)
+    #     absorb whatever renormalization is needed, exactly mirroring what re-stress itself does
+    #     naturally (it collapses the sink, not the user message) -- never the user message.
+    system_prompt_len = getattr(module.config, "system_prompt_len", None)
+    layer_threshold  = getattr(module.config, "layer_threshold", 25)
+    layer_upper_bound = getattr(module.config, "layer_upper_bound", None)  # None = paper's full 26-31 range
+    query_len = query.shape[2]
+    layer_in_range = module.layer_idx > layer_threshold and (
+        layer_upper_bound is None or module.layer_idx <= layer_upper_bound
+    )
+    if system_prompt_len is not None and layer_in_range and query_len > 1:
+        sys_start = 2                                  # skip BOS / header tokens
+        sys_end = min(system_prompt_len, attn_weights.shape[-1])
+        if sys_end > sys_start:
+            seg_len = sys_end - sys_start
+            n_cycles = getattr(module.config, "sin_cycles", 8.0)       # many small spikes, not one hump
+            rel_amplitude = getattr(module.config, "sin_rel_amplitude", 0.4)  # small wobble around the base level
+            target_share = getattr(module.config, "sin_target_share", 0.65)  # match re-stress's ~60-67%
+
+            user_part = attn_weights[:, :, :, sys_end:]              # left untouched, exactly
+            user_mass = user_part.sum(dim=-1, keepdim=True).float()
+            # A row must sum to 1. Fixing user exactly AND forcing system-prompt share to a flat
+            # target_share can overshoot 1 for heads whose baseline user share alone already
+            # exceeds (1 - target_share) -- there is no valid distribution that hits the full
+            # target for those heads without touching the user message. Cap per-head instead of
+            # silently producing an invalid (>1) row.
+            eps = 1e-4
+            effective_share = torch.clamp(target_share - torch.zeros_like(user_mass), min=0.0)
+            effective_share = torch.minimum(effective_share, (1.0 - user_mass - eps).clamp(min=0.0))
+
+            t = torch.linspace(
+                0, n_cycles * math.pi, seg_len, device=attn_weights.device, dtype=torch.float32
+            )
+            oscillation = torch.sin(t).view(1, 1, 1, -1)  # rapid up/down, in [-1, 1]
+            base = effective_share / seg_len  # (batch, heads, q_len, 1), broadcasts against oscillation
+            pattern = (base * (1.0 + rel_amplitude * oscillation)).clamp(min=0)
+            pattern = pattern.to(attn_weights.dtype).expand(
+                attn_weights.shape[0], attn_weights.shape[1], attn_weights.shape[2], seg_len
+            )
+
+            sys_mass_new = pattern.sum(dim=-1, keepdim=True).float()
+            head_part_old = attn_weights[:, :, :, :sys_start]
+            head_mass_old = head_part_old.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+            # Whatever's left after fixing user + the new system-prompt pattern goes to the
+            # BOS/header tokens, scaled proportionally -- guaranteed >= 0 now that effective_share
+            # is capped, so the row always sums to (very close to) 1.
+            remaining = (1.0 - user_mass - sys_mass_new).clamp(min=0.0)
+            head_part_new = (head_part_old * (remaining / head_mass_old)).to(attn_weights.dtype)
+
+            attn_weights = torch.cat([head_part_new, pattern, user_part], dim=-1)
+    # --- End System Prompt Attention Amplification ---
+
     attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
 
     # --- Attention Visualization ---
