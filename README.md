@@ -14,6 +14,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+> **This is a research fork.** It implements and empirically tests two inference-time
+> privacy defenses for LLaMA 3.1 8B Instruct from *"Architectural Defenses Against
+> Inference Attacks in LLMs Using Prompt Injection and Attention Rewiring."*
+>
+> - **[Attention Sink Autopsy](research/attention_sink_autopsy.html)** — interactive
+>   visualization of real attention weights across baseline, layer depth, embedding
+>   re-stress, and nine iterations of a sinusoidal attention defense (open the file
+>   directly in a browser).
+> - **[README_RESEARCH.md](README_RESEARCH.md)** — setup instructions and findings summary.
+> - **[research/CLAUDE.md](research/CLAUDE.md)** — full version history and open next steps.
+>
+> Everything below this point is the upstream Hugging Face Transformers README.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://huggingface.co/datasets/huggingface/documentation-images/raw/main/transformers-logo-dark.svg">
